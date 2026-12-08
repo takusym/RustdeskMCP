@@ -21,8 +21,10 @@ use serde_json::{json, Map, Value};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
+    fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
+    path::PathBuf,
     str::FromStr,
     sync::{Mutex, Once, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -32,6 +34,8 @@ const MCP_ENABLE_OPTION: &str = "enable-mcp-server";
 const MCP_ENABLE_OPTION_LEGACY: &str = "enable-mcp-agent";
 const MCP_LISTEN_ADDR: &str = "127.0.0.1:59940";
 const MCP_HTTP_PATH: &str = "/mcp";
+const MCP_TOKEN_FILE_ENV: &str = "RUSTDESK_MCP_TOKEN_FILE";
+const MCP_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MCP_SERVER_NAME: &str = "rustdesk";
 const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
@@ -40,6 +44,7 @@ const SESSION_READY_TIMEOUT: Duration = Duration::from_secs(12);
 const FRAME_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 static START_MCP_SERVER: Once = Once::new();
+static MCP_BEARER_TOKEN: OnceLock<String> = OnceLock::new();
 static DESKTOP_SESSION_REGISTRY: OnceLock<Mutex<HashMap<String, DesktopSessionHandle>>> =
     OnceLock::new();
 static FRAME_CACHE: OnceLock<Mutex<HashMap<(SessionID, usize), CachedFrame>>> = OnceLock::new();
@@ -62,7 +67,130 @@ pub fn start_server_once() {
     });
 }
 
+fn default_mcp_token_path() -> io::Result<PathBuf> {
+    if let Some(p) = std::env::var_os(MCP_TOKEN_FILE_ENV).filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(p));
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME/USERPROFILE not set"))?;
+    Ok(PathBuf::from(home).join(".config").join("rustdesk-mcp").join("token"))
+}
+
+fn load_or_create_token_at(path: &std::path::Path) -> io::Result<String> {
+    if let Ok(existing) = fs::read_to_string(path) {
+        let trimmed = existing.trim().to_string();
+        if trimmed.len() >= 32 {
+            return Ok(trimmed);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let generated = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    #[cfg(unix)]
+    let mut opts = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut o = fs::OpenOptions::new();
+        o.mode(0o600);
+        o
+    };
+    #[cfg(not(unix))]
+    let mut opts = fs::OpenOptions::new();
+    match opts.write(true).create_new(true).open(path) {
+        Ok(mut f) => {
+            f.write_all(generated.as_bytes())?;
+            f.write_all(b"\n")?;
+            f.sync_all()?;
+            Ok(generated)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let trimmed = fs::read_to_string(path)?.trim().to_string();
+            if trimmed.len() >= 32 {
+                Ok(trimmed)
+            } else {
+                Err(io::Error::new(io::ErrorKind::InvalidData, "existing MCP token is too short"))
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn server_bearer_token() -> Result<&'static str, String> {
+    if let Some(tok) = MCP_BEARER_TOKEN.get() {
+        return Ok(tok.as_str());
+    }
+    let path = default_mcp_token_path().map_err(|e| format!("MCP token path error: {e}"))?;
+    let tok = load_or_create_token_at(&path)
+        .map_err(|e| format!("MCP token file {} error: {e}", path.display()))?;
+    let _ = MCP_BEARER_TOKEN.set(tok);
+    MCP_BEARER_TOKEN
+        .get()
+        .map(String::as_str)
+        .ok_or_else(|| "MCP token initialization failed".to_string())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_allowed_loopback_host(host_header: &str) -> bool {
+    let h = host_header.trim().to_ascii_lowercase();
+    let without_port = if let Some(rest) = h.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        h.split(':').next().unwrap_or("")
+    };
+    matches!(without_port, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn authorize_http_request(request: &HttpRequest, expected_token: &str) -> Option<HttpResponse> {
+    if request.headers.contains_key("origin") {
+        return Some(HttpResponse::text(
+            403,
+            "Forbidden",
+            "Cross-origin requests are disabled for RustDesk MCP",
+        ));
+    }
+    if let Some(host) = request.headers.get("host") {
+        if !is_allowed_loopback_host(host) {
+            return Some(HttpResponse::text(
+                403,
+                "Forbidden",
+                "Invalid Host header for loopback RustDesk MCP",
+            ));
+        }
+    }
+    let auth = request
+        .headers
+        .get("authorization")
+        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+        .map(str::trim)
+        .unwrap_or("");
+    if !constant_time_eq(auth.as_bytes(), expected_token.as_bytes()) {
+        return Some(HttpResponse::text(
+            401,
+            "Unauthorized",
+            "Valid Authorization: Bearer <token> required",
+        ));
+    }
+    None
+}
+
 fn serve_http() -> io::Result<()> {
+    let _ = server_bearer_token().map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
     let listener = TcpListener::bind(MCP_LISTEN_ADDR)?;
     log::info!("RustDesk MCP HTTP listening on http://{MCP_LISTEN_ADDR}{MCP_HTTP_PATH}");
     for stream in listener.incoming() {
@@ -87,15 +215,24 @@ fn handle_http_client(mut stream: TcpStream) -> io::Result<()> {
         Some(request) => request,
         None => return Ok(()),
     };
-    let response = route_http_request(request);
+    let expected = match server_bearer_token() {
+        Ok(tok) => tok,
+        Err(err) => {
+            return write_http_response(
+                &mut stream,
+                HttpResponse::text(500, "Internal Server Error", err),
+            );
+        }
+    };
+    let response = route_http_request(request, expected);
     write_http_response(&mut stream, response)
 }
 
-fn route_http_request(request: HttpRequest) -> HttpResponse {
-    let path = request.path.split('?').next().unwrap_or_default();
-    if request.method == "OPTIONS" {
-        return HttpResponse::empty(204, "No Content");
+fn route_http_request(request: HttpRequest, expected_token: &str) -> HttpResponse {
+    if let Some(denied) = authorize_http_request(&request, expected_token) {
+        return denied;
     }
+    let path = request.path.split('?').next().unwrap_or_default();
     if path != "/" && path != MCP_HTTP_PATH {
         return HttpResponse::text(404, "Not Found", "RustDesk MCP endpoint not found");
     }
@@ -1558,6 +1695,12 @@ fn read_http_request(stream: &TcpStream) -> io::Result<Option<HttpRequest>> {
             let value = value.trim().to_string();
             if key == "content-length" {
                 content_length = value.parse::<usize>().unwrap_or_default();
+                if content_length > MCP_MAX_BODY_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "request body exceeds 4MiB limit",
+                    ));
+                }
             }
             headers.insert(key, value);
         }
@@ -1580,18 +1723,6 @@ fn write_http_response(stream: &mut TcpStream, response: HttpResponse) -> io::Re
     let mut headers = vec![
         ("Connection".to_string(), "close".to_string()),
         ("Content-Length".to_string(), response.body.len().to_string()),
-        (
-            "Access-Control-Allow-Origin".to_string(),
-            "*".to_string(),
-        ),
-        (
-            "Access-Control-Allow-Headers".to_string(),
-            "Content-Type, Accept, MCP-Protocol-Version".to_string(),
-        ),
-        (
-            "Access-Control-Allow-Methods".to_string(),
-            "POST, GET, OPTIONS".to_string(),
-        ),
         (
             "MCP-Protocol-Version".to_string(),
             MCP_PROTOCOL_VERSION.to_string(),
@@ -1961,5 +2092,82 @@ impl ProtocolError {
             code,
             message: message.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    fn req(method: &str, path: &str, headers: &[(&str, &str)]) -> HttpRequest {
+        let mut h = HashMap::new();
+        for (k, v) in headers {
+            h.insert(k.to_ascii_lowercase(), (*v).to_string());
+        }
+        HttpRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            headers: h,
+            body: br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.to_vec(),
+        }
+    }
+
+    #[test]
+    fn denies_missing_or_wrong_bearer_and_cors_preflight() {
+        let tok = "a".repeat(64);
+        assert_eq!(route_http_request(req("POST", "/mcp", &[]), &tok).status_code, 401);
+        assert_eq!(
+            route_http_request(req("POST", "/mcp", &[("authorization", "Bearer wrong")]), &tok).status_code,
+            401
+        );
+        assert_eq!(
+            route_http_request(
+                req("POST", "/mcp", &[("authorization", &format!("Bearer {tok}")), ("origin", "https://evil.example")]),
+                &tok
+            ).status_code,
+            403
+        );
+        assert_eq!(
+            route_http_request(
+                req("POST", "/mcp", &[("authorization", &format!("Bearer {tok}")), ("host", "evil.example:59940")]),
+                &tok
+            ).status_code,
+            403
+        );
+        assert_eq!(
+            route_http_request(
+                req("OPTIONS", "/mcp", &[("authorization", &format!("Bearer {tok}")), ("host", "127.0.0.1:59940")]),
+                &tok
+            ).status_code,
+            405
+        );
+    }
+
+    #[test]
+    fn creates_0600_token_file_and_emits_no_cors_headers() {
+        let dir = std::env::temp_dir().join(format!("rdmcp-tok-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let tok_path = dir.join("token");
+        let tok = load_or_create_token_at(&tok_path).unwrap();
+        assert_eq!(tok.len(), 64);
+        assert_eq!(load_or_create_token_at(&tok_path).unwrap(), tok);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&tok_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut buf = Vec::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut srv, _) = listener.accept().unwrap();
+        write_http_response(&mut srv, HttpResponse::text(401, "Unauthorized", "nope")).unwrap();
+        drop(srv);
+        client.read_to_end(&mut buf).unwrap();
+        let wire = String::from_utf8_lossy(&buf);
+        assert!(!wire.contains("Access-Control-Allow-Origin"));
     }
 }
